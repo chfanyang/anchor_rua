@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+memory_store
+artifacts/
+.pytest_cache/
+*.tmp
+
