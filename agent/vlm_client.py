@@ -127,20 +127,43 @@ class VLMClient:
         with urllib.request.urlopen(req, timeout=90) as response:
             return json.load(response)["choices"][0]["message"]["content"]
 
-    def select_som_anchors(self, rgb, mask, points, groups, description, *, view_index=0, out=None):
+    def select_som_anchors(
+        self,
+        rgb,
+        mask,
+        points,
+        groups=None,
+        description="",
+        *,
+        num_anchors=None,
+        view_index=0,
+        out=None,
+    ):
         if view_index != 0:
             raise ValueError("SoM is only defined on the main view")
+        all_ids = list(range(1, len(points) + 1))
+        if groups is None:
+            n = num_anchors if num_anchors is not None else 2
+            groups = [all_ids for _ in range(n)]
         if len(groups) not in (2, 3) or any(
-            not g or not set(g) <= set(range(1, len(points) + 1)) for g in groups
+            not g or not set(g) <= set(all_ids) for g in groups
         ):
             raise ValueError("Invalid candidate groups")
         img = render_som(rgb, mask, points)
         if out is not None:
             cv2.imwrite(str(out), img[:, :, ::-1])
-        constraints = " ".join(
-            f"p{i + 1} must be one of {list(group)}." for i, group in enumerate(groups)
+        ungrouped = all(list(g) == all_ids for g in groups)
+        if ungrouped:
+            constraints = f"Pick {len(groups)} distinct integer IDs from {all_ids}."
+        else:
+            constraints = " ".join(
+                f"p{i + 1} must be one of {list(group)}." for i, group in enumerate(groups)
+            )
+        prompt = (
+            f"Choose numbered yellow dots on this object. {description} {constraints} "
+            f"Return one JSON object whose keys are p1 through p{len(groups)} and values "
+            "are distinct integer IDs. No coordinates, alternatives or explanations."
         )
-        prompt = f"Choose numbered yellow dots on this object. {description} {constraints} Return one JSON object whose keys are p1 through p{len(groups)} and values are distinct integer IDs. No coordinates, alternatives or explanations."
         for _ in range(2):
             raw = self._query(img, prompt, groups)
             for match in re.finditer(r"\{[^{}]+\}|\[\s*\d+(?:\s*,\s*\d+)+\s*\]", raw):
