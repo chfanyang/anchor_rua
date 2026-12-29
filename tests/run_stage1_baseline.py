@@ -124,6 +124,7 @@ def main():
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--vision-gpu", type=int, default=0)
     parser.add_argument("--seed0-only", action="store_true")
+    parser.add_argument("--warm-only", action="store_true")
     args = parser.parse_args()
 
     if os.environ.get("OMNI_KIT_ACCEPT_EULA") != "YES":
@@ -132,19 +133,22 @@ def main():
     out_root = args.out.resolve()
     out_root.mkdir(parents=True, exist_ok=True)
     git_head = cli("git", "-C", str(HERE), "rev-parse", "--short", "HEAD")
-    cards = inventory()
-    check_vision(args.vision_gpu, cards, shared=True)
-    avail = shared_plan(cards, exclude=(args.vision_gpu,))
-    if not avail:
-        raise RuntimeError("No free simulation GPUs (>= 20 GiB free)")
-
-    batch = dict(git_head=git_head, vision_gpu=args.vision_gpu, seeds=[])
-    seed0_res = launch_worker(out_root, 0, avail[0], args.vision_gpu)
-    batch["seeds"].append(seed0_res)
-    write_summary(out_root, batch)
-
-    if args.seed0_only:
-        return
+    batch_path = out_root / "batch.json"
+    if args.warm_only and batch_path.exists():
+        batch = json.loads(batch_path.read_text())
+        batch["seeds"] = [r for r in batch.get("seeds", []) if r.get("seed") == 0]
+    else:
+        cards = inventory()
+        check_vision(args.vision_gpu, cards, shared=True)
+        avail = shared_plan(cards, exclude=(args.vision_gpu,))
+        if not avail:
+            raise RuntimeError("No free simulation GPUs (>= 20 GiB free)")
+        batch = dict(git_head=git_head, vision_gpu=args.vision_gpu, seeds=[])
+        seed0_res = launch_worker(out_root, 0, avail[0], args.vision_gpu)
+        batch["seeds"].append(seed0_res)
+        write_summary(out_root, batch)
+        if args.seed0_only:
+            return
     if not (out_root / "memory_store" / "index.json").is_file():
         print("Seed 0 did not commit memory_store/index.json; warm Seeds 1-5 not started.", flush=True)
         return

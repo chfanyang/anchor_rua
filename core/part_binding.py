@@ -76,8 +76,8 @@ def sample_mask_candidates(mask: np.ndarray, num_points: int = 12) -> np.ndarray
         chosen.append(p.astype(float))
         return True
 
-    # 1) 4 medial-axis (skeleton) stations evenly spaced along the major PCA axis.
-    for q in (0.08, 0.25, 0.54, 0.84):
+    # 1) 4 medial-axis (skeleton) stations uniformly spaced along the major PCA axis.
+    for q in (0.10, 0.35, 0.60, 0.85):
         s_target = s_min + q * s_span
         band = np.abs(proj[:, 0] - s_target) <= max(1.5, 0.08 * s_span)
         if not band.any():
