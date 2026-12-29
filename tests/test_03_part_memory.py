@@ -95,17 +95,20 @@ def record_rgb(adapter, out, report):
 
 
 def run_seed(adapter, client, seed, root, mode, *, isolated=False, record=False):
-    from functools import partial
+    from dataclasses import asdict
 
     from utils.cluttered_generator import UnStableError
 
-    from ..core.rgb_geometry import survey_once_more
-    from .pour_binding import bind_pour, survey_target
-    from .pour_diagnostics import mouth_center
+    from ..agent.diagnostics import draw, survey_failure
+    from ..core.config import default_archetypes, load_config
+    from ..core.part_memory import PartMemory
+    from ..core.primitives import PrimitiveExecutor
+    from ..core.rgb_geometry import StereoFailure, survey_once_more
+    from ..tasks import pour_liquid_into_cup
     from .pour_eval import PourEvaluation
-    from .pour_execution import execute_pour
 
     start = time.monotonic()
+    cfg = load_config()
     out = root if isolated else root / f"seed_{seed}"
     bank = Path("/memory_store") if isolated else root / "memory_store"
     out.mkdir(exist_ok=isolated)
@@ -114,6 +117,7 @@ def run_seed(adapter, client, seed, root, mode, *, isolated=False, record=False)
     )
     vlm = VLMClient(mode if seed == 0 else "disabled", vision=client)
     report.update(vlm_mode=vlm.mode, vlm_calls=vlm.calls, view2_vlm_calls=0)
+    memory = PartMemory(bank, default_archetypes(cfg))
     try:
         reset_layout(adapter, report["task"], seed, report, UnStableError)
         report["rgb_products"] = len(adapter.env.capture_manager.tiled_render_products)
@@ -123,9 +127,26 @@ def run_seed(adapter, client, seed, root, mode, *, isolated=False, record=False)
             with audit.listen(), record_rgb(adapter, out, report) if record else nullcontext():
                 head = adapter.get_rgb_observations()["cam_head"]
                 cv2.imwrite(str(out / "initial_head.png"), head.rgb[:, :, ::-1])
-                uv = survey_target(client, head)
+                boxes = np.asarray(
+                    [client.segment(head.rgb, obj)["bbox"] for obj in ("bottle", "cup")],
+                    dtype=float,
+                )
+                uv = boxes.reshape(-1, 2).mean(axis=0)
                 report["survey_uv"] = uv.tolist()
                 attempts = report["survey_attempts"] = []
+                ex_holder = {}
+
+                def capture(aim):
+                    if len(attempts) > 1:
+                        old = out / "first_survey"
+                        old.mkdir(exist_ok=True)
+                        for file in [*out.glob("*.png"), out / "progress.json"]:
+                            if file.exists():
+                                file.replace(old / file.name)
+                        save_json(old / "observation.json", report)
+                    return adapter.capture_multi_view(
+                        "right", target_uv=aim, table_z=float(cfg["table_plane"]["z_m"])
+                    )
 
                 def process(views, i):
                     report["views"] = {}
@@ -135,50 +156,90 @@ def run_seed(adapter, client, seed, root, mode, *, isolated=False, record=False)
                         )
                         if not cv2.imwrite(str(out / f"{cam.name}.png"), cam.rgb[:, :, ::-1]):
                             raise IOError(cam.name)
-                    for key in ("routing", "segment", "openings"):
+                    for key in ("routing", "segment"):
                         report.pop(key, None)
-                    save_json(out / "progress.json", report)
-                    return bind_pour(adapter, views, client, vlm, bank, out, report)
+                    ex = PrimitiveExecutor(
+                        adapter,
+                        views,
+                        vision=client,
+                        memory=memory,
+                        vlm=vlm,
+                        config=cfg,
+                        out_dir=out,
+                        report=report,
+                        strict=True,
+                    )
+                    # Bind initial frames during survey so StereoFailure may retry one viewpoint.
+                    arm = "left"
+                    side = np.array([1.0, 0.0, 0.0])
+                    neck = ex.frame("bottle", "neck", arm=arm)
+                    rim = ex.frame("bottle", "rim", arm=arm, task_dir_hint=side, avoid_parts=[neck])
+                    cup = ex.frame("cup", "opening", arm=arm)
+                    ex_holder["ex"] = ex
+                    ex_holder["frames"] = (neck, rim, cup)
+                    return ex
 
-                def capture(aim):
-                    if len(attempts) > 1:
-                        old = out / "first_survey"
-                        old.mkdir()
-                        for file in [*out.glob("*.png"), out / "progress.json"]:
-                            if file.exists():
-                                file.replace(old / file.name)
-                        save_json(old / "observation.json", report)
-                    return adapter.capture_multi_view("right", target_uv=aim)
+                views, ex = survey_once_more(capture, process, uv, head.K[:2, 2], attempts)
+                neck, rim, cup = ex_holder["frames"]
+                report["frames"] = {
+                    f"{p.obj}::{p.part}": dict(
+                        T=p.T.tolist(),
+                        anchors=p.anchors.tolist(),
+                        scale_m=asdict(p.scale) | {"H": p.scale.H},
+                        reprojection_px=p.reprojection_px,
+                        angles_deg=p.angles_deg,
+                    )
+                    for p in (neck, rim, cup)
+                }
+                # Reuse the just-bound frames on the first frame() call of the script without re-running VLM.
+                cached = dict(ex.frames)
+                orig_frame = ex.frame
 
-                views, (ex, memory, pending) = survey_once_more(
-                    capture, process, uv, head.K[:2, 2], attempts
-                )
+                def cached_once(obj, part, *a, **kw):
+                    if (obj, part) in cached:
+                        return cached.pop((obj, part))
+                    return orig_frame(obj, part, *a, **kw)
+
+                ex.frame = cached_once
+
+                def observe(arm, src, goal, tcp):
+                    if src == rim and report.get("hover_xy_error_mm") is None:
+                        cur = ex.current(rim, arm)
+                        if np.linalg.norm(cur[:2, 3] - cup.T[:2, 3]) < 0.03:
+                            report["hover_xy_error_mm"] = float(
+                                np.linalg.norm(cur[:2, 3] - cup.T[:2, 3]) * 1000.0
+                            )
+
+                ex.observer = observe
                 save_json(out / "progress.json", report)
-                execute_pour(
-                    adapter,
-                    ex,
-                    views,
+                pour_liquid_into_cup.run(ex, arm="left")
+                cams, poses = adapter.snapshot()
+                draw(
                     out,
-                    report,
-                    report["parameters"],
-                    observe_mouth=partial(mouth_center, min_chroma=(4, 4)),
+                    "final_overlay",
+                    cams["cam_head"],
+                    [
+                        (neck, ex.current(neck, "left") if ex.chain.held("left") else neck.T),
+                        (rim, ex.current(rim, "left") if ex.chain.held("left") else rim.T),
+                        (cup, cup.T),
+                    ],
+                    poses["left"],
+                    adapter.fingers("left"),
                 )
         finally:
             report["evaluation"] = audit.finish()
             report["task_success"] = report["evaluation"]["end"]["task_success"]
             report["actions"] = report["evaluation"]["end"]["step"]
-        report["bank_written"] = seed == 0 and memory.commit(
-            pending, task_success=report["task_success"]
-        )
-        passed = (
-            report["task_success"]
-            and report["actions"] <= 400
-            and all(report["dry_run_checks"].values())
-        )
+        report["bank_written"] = seed == 0 and ex.commit_memory(task_success=report["task_success"])
+        passed = bool(report["task_success"] and report["actions"] <= 400)
         report["status"] = "passed" if passed else "failed"
     except Exception:
         report.update(error=traceback.format_exc(), status="failed")
         print(report["error"], flush=True)
+        try:
+            survey_failure(out / "failure_overlay.png", adapter, report)
+        except Exception:
+            pass
     finally:
         report["episode_s"] = time.monotonic() - start
         save_json(out / "report.json", report)
@@ -197,13 +258,9 @@ def run_seed(adapter, client, seed, root, mode, *, isolated=False, record=False)
         vlm=vlm.calls,
         routes=routes,
         max_reprojection_px=max(errors, default=None),
-        independent_opening_error_px=[
-            d["independent_error_px"]
-            for d in report.get("openings", {}).values()
-            if "independent_error_px" in d
-        ],
         hover_xy_error_mm=report.get("hover_xy_error_mm"),
         end=report.get("evaluation", {}).get("end"),
+        error=report.get("error", "").strip().splitlines()[-1] if report.get("error") else None,
     )
     print("RESULT", summary, flush=True)
     return summary
@@ -312,19 +369,6 @@ class ContractTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             reset_layout(adapter, "pour", 4, report, ValueError)
 
-    def test_bright_opening_excludes_neck_band(self):
-        from types import SimpleNamespace
-
-        from .pour_binding import opening
-
-        rgb = np.zeros((220, 100, 3), np.uint8)
-        mask = np.zeros(rgb.shape[:2], bool)
-        mask[20:200, 25:75] = True
-        rgb[20:24, 40:60] = [220, 220, 211]
-        rgb[54:72, 35:65] = [170, 165, 122]
-        point, _ = opening(SimpleNamespace(rgb=rgb), mask, True)
-        np.testing.assert_allclose(point, [49.5, 21.5])
-
     def test_thresholds(self):
         from ..core.part_memory import route
 
@@ -431,7 +475,6 @@ class ContractTests(unittest.TestCase):
 
         mask = np.zeros((120, 80), bool)
         mask[10:110, 10:70] = True
-        regions = [np.column_stack([np.full(60, x), np.arange(30, 90)]) for x in (25, 54)]
 
         # Ambiguous wide plateau with a deliberately incorrect argmax.
         def flat(*_):
@@ -452,19 +495,22 @@ class ContractTests(unittest.TestCase):
             )
             log = {}
             vlm = VLMClient("disabled")
-            result, *_ = primary_select(
+            view = SimpleNamespace(
+                rgb=np.zeros((*mask.shape, 3), np.uint8),
+                K=np.array([[300.0, 0.0, 40.0], [0.0, 300.0, 60.0], [0.0, 0.0, 1.0]]),
+            )
+            result, routes, *_ = primary_select(
                 mem,
                 "paper::face",
                 "flat",
                 SimpleNamespace(dino_match=flat),
                 vlm,
-                SimpleNamespace(rgb=np.zeros((*mask.shape, 3), np.uint8)),
+                view,
                 mask,
-                regions,
-                "",
-                Path(d),
-                log,
+                out=Path(d),
+                log=log,
             )
+            self.assertEqual(routes, ["B", "B"])
             self.assertEqual([x["route"] for x in log["primary"]], ["B", "B"])
             np.testing.assert_allclose(np.array(result)[:, 1], 60, atol=1)
             self.assertEqual(sum(vlm.calls.values()), 0)

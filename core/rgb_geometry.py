@@ -344,7 +344,7 @@ def estimate_part_scale_rgb(
     v_axis = _unit(T_part[:3, 1])
     w_axis = _unit(T_part[:3, 2])
 
-    # Width W: select view whose optical axis is closest to perpendicular to local v.
+    # Width W: select view whose optical axis is closest to perpendicular to local v (Spec 3.2.3).
     w_order = sorted(
         range(len(views)),
         key=lambda i: abs(float(views[i].T_world_from_cam_cv[:3, 2] @ v_axis)),
@@ -352,28 +352,32 @@ def estimate_part_scale_rgb(
     width = None
     for idx in w_order:
         cam, mask = views[idx], np.asarray(masks[idx], dtype=bool)
-        uv1 = np.array(project_3d_to_2d(p1, cam)[:2])
         v2d = _projected_axis_2d(p1, v_axis, cam)
         if v2d is None:
             v2d = np.array([1.0, 0.0])
-        # Try anchor p1; if p1 sits right on a silhouette tip, measure across midpoint of (p1, p2).
+        u2d = _projected_axis_2d(p1, _unit(T_part[:3, 0]), cam)
+        perp_u2d = np.array([-u2d[1], u2d[0]]) if u2d is not None else None
+        # Try anchor p1; if p1 sits right on a silhouette edge, probe midpoint of (p1, p2).
         for probe_3d in (p1, 0.5 * (p1 + p2)):
             uv_probe = np.array(project_3d_to_2d(probe_3d, cam)[:2])
-            try:
-                chord = mask_chord(mask, uv_probe, direction=v2d, snap_px=3.0)
-            except ValueError:
+            z = project_3d_to_2d(probe_3d, cam)[2]
+            if z <= 1e-6:
                 continue
-            if np.linalg.norm(chord[1] - chord[0]) >= 3.0:
+            chords_m = []
+            for d2d in (v2d, perp_u2d):
+                if d2d is None:
+                    continue
                 try:
-                    s_a = ray_line_param(probe_3d, v_axis, chord[0], cam)
-                    s_b = ray_line_param(probe_3d, v_axis, chord[1], cam)
-                    cand = abs(s_b - s_a)
+                    chord = mask_chord(mask, uv_probe, direction=d2d, snap_px=3.0)
                 except ValueError:
-                    z = project_3d_to_2d(probe_3d, cam)[2]
+                    continue
+                if np.linalg.norm(chord[1] - chord[0]) >= 3.0:
                     cand = float(np.linalg.norm((chord[1] - chord[0]) / cam.K.diagonal()[:2]) * z)
-                if np.isfinite(cand) and cand > 1e-4:
-                    width = float(cand)
-                    break
+                    if np.isfinite(cand) and cand > 1e-4:
+                        chords_m.append(cand)
+            if chords_m:
+                width = float(min(chords_m))
+                break
         if width is not None:
             break
     if width is None or width <= 0:
@@ -449,15 +453,21 @@ def project_masks_to_table_cylinders(
         depth_m = project_3d_to_2d(base_3d, cam)[2]
         x, y, bw, _ = cv2.boundingRect(mask.astype(np.uint8))
         radius_m = float(0.5 * bw * depth_m / cam.K[0, 0])
+        # The lowest silhouette row touches the front edge of the base; step inward along the
+        # horizontal camera view direction by radius_m to estimate the cylinder axis center.
+        cam_z = cam.T_world_from_cam_cv[:3, 2]
+        cam_h = cam_z - float(cam_z @ n_unit) * n_unit
+        cam_h_norm = float(np.linalg.norm(cam_h))
+        center_3d = base_3d + (radius_m * cam_h / cam_h_norm if cam_h_norm > 1e-6 else 0.0)
         top_sel = ys <= min(y_max, int(ys.min()) + 2)
         u_top = float(np.median(xs[top_sel]))
         try:
-            height_m = max(0.01, ray_line_param(base_3d, n_unit, (u_top, float(ys.min())), cam))
+            height_m = max(0.01, ray_line_param(center_3d, n_unit, (u_top, float(ys.min())), cam))
         except ValueError:
             height_m = float(max(1, y_max - int(ys.min())) * depth_m / cam.K[1, 1])
         cylinders.append(
             CylinderObstacle(
-                center_xy=base_3d[:2].copy(),
+                center_xy=center_3d[:2].copy(),
                 radius_m=radius_m,
                 z_min=z_table,
                 z_max=z_table + height_m,

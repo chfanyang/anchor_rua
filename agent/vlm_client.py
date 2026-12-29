@@ -32,26 +32,23 @@ def render_som(rgb, mask, points):
     u, v = offset
     out[v : v + enlarged.shape[0], u : u + enlarged.shape[1]] = enlarged
     dots = np.rint((pts - lo + 0.5) * scale + offset - 0.5).astype(int)
-    for group in np.array_split(np.argsort(dots[:, 0]), 2):
-        for i, j in enumerate(group[np.argsort(dots[group, 1])]):
-            x = 40 if j in np.argsort(dots[:, 0])[: (len(dots) + 1) // 2] else 640
-            y = round(600 * (i + 1) / (len(group) + 1))
-            p = tuple(dots[j])
-            cv2.line(out, (x, y), p, (250, 210, 40), 1, cv2.LINE_AA)
-            cv2.circle(out, (x, y), 20, (250, 210, 40), -1)
-            cv2.putText(
-                out,
-                str(j + 1),
-                (x - 9 * len(str(j + 1)), y + 9),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.83,
-                (0, 0, 0),
-                2,
-                cv2.LINE_AA,
-            )
-    for dot in dots:
-        cv2.circle(out, tuple(dot), 5, (0, 0, 0), -1)
-        cv2.circle(out, tuple(dot), 3, (255, 230, 0), -1)
+    # Standard Set-of-Mark badges centered directly on each candidate dot (zero crossing lines).
+    for j, dot in enumerate(dots):
+        p = tuple(int(c) for c in dot)
+        label = str(j + 1)
+        cv2.circle(out, p, 16, (0, 0, 0), -1, cv2.LINE_AA)
+        cv2.circle(out, p, 14, (250, 215, 40), -1, cv2.LINE_AA)
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.62, 2)
+        cv2.putText(
+            out,
+            label,
+            (p[0] - tw // 2, p[1] + th // 2),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.62,
+            (0, 0, 0),
+            2,
+            cv2.LINE_AA,
+        )
     return out
 
 

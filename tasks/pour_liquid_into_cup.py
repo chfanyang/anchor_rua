@@ -11,7 +11,7 @@ def run(ex, arm="left", *, pretilt_deg=75.0, max_deg=132.0, pour_step_deg=1.0, h
     side = np.array([1.0 if arm == "left" else -1.0, 0.0, 0.0])
     neck = ex.frame("bottle", "neck", arm=arm)
     rim = ex.frame("bottle", "rim", arm=arm, task_dir_hint=side, avoid_parts=[neck])
-    cup = ex.frame("cup", "rim", arm=arm)
+    cup = ex.frame("cup", "opening", arm=arm)
     ex.grip("open", arm=arm, target_part=neck)
     ex.align("ee", neck, arm=arm, guard=guard)
     ex.drive("ee", neck, translate("w", -(neck.scale.h_top + ex.clear_margin_of(neck))), arm=arm, guard=guard)

@@ -162,8 +162,7 @@ class PrimitiveTests(unittest.TestCase):
         self.assertEqual(guard.override, "stop")
 
     def test_visibility_and_parallax(self):
-        from ..core.rgb_geometry import triangulate_checked
-        from .pour_diagnostics import mouth_center
+        from ..core.rgb_geometry import check_gripper_reprojection, triangulate_checked
         from .test_geometry import camera
 
         cam = self.views[0]
@@ -171,5 +170,8 @@ class PrimitiveTests(unittest.TestCase):
         near.rgb.fill(125)
         with self.assertRaisesRegex(ValueError, "parallax"):
             triangulate_checked([(cam, (320, 240)), (near, (317, 240))])
-        cam.rgb[0:10, 295:320] = [140, 140, 90]
-        self.assertIsNone(mouth_center(cam, [310, -90]))
+        mask = np.zeros(cam.rgb.shape[:2], bool)
+        mask[230:250, 310:330] = True
+        T_behind = np.eye(4)
+        T_behind[2, 3] = -1.0
+        self.assertFalse(check_gripper_reprojection(T_behind, np.zeros((1, 3)), cam, mask).in_view)

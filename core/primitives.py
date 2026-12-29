@@ -375,7 +375,7 @@ class PrimitiveExecutor:
             return self._result(False, "OBSTACLE_BLOCKED")
         status = self.adapter.move_ee_pose(arm, tcp, compliant=compliant)
         if not status["reached"]:
-            if getattr(self.adapter, "ended", False):
+            if getattr(self.adapter, "ended", False) is True:
                 return ExecResult(True)
             return self._result(False, f"TCP failed: {status}, goal={tcp.tolist()}")
         if self.observer:
@@ -453,7 +453,7 @@ class PrimitiveExecutor:
             diff = Rotation.from_matrix(goal[:3, :3] @ start[:3, :3].T).as_rotvec()
             N = max(N, int(np.ceil(np.linalg.norm(diff) / self.rotation_step)))
             for a in np.linspace(0.0, 1.0, N + 1)[1:]:
-                if getattr(self.adapter, "ended", False):
+                if getattr(self.adapter, "ended", False) is True:
                     return ExecResult(True)
                 waypoint = start.copy()
                 waypoint[:3, 3] += a * (goal[:3, 3] - start[:3, 3])
@@ -501,7 +501,7 @@ class PrimitiveExecutor:
             raise ValueError("step_size must be positive")
         N = max(1, int(np.ceil(abs(motion.amount) / step))) if abs(motion.amount) > 1e-12 else 0
         for i in range(1, N + 1):
-            if getattr(self.adapter, "ended", False):
+            if getattr(self.adapter, "ended", False) is True:
                 return ExecResult(True)
             result = self._move(src, local_motion(start, ref, motion, i / N), arm, compliant, guard)
             if not result.ok:
@@ -510,7 +510,7 @@ class PrimitiveExecutor:
             has_joints = hasattr(self.adapter, "joints") and hasattr(self.adapter, "command_joints")
             q = self.adapter.joints(arm) if has_joints else None
             for _ in range(int(hold_steps)):
-                if getattr(self.adapter, "ended", False):
+                if getattr(self.adapter, "ended", False) is True:
                     break
                 if guard is not None:
                     try:

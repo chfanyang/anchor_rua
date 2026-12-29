@@ -38,7 +38,7 @@ archetypes:
     needs_roll: false
     clear_margin_m: 0.03
     width_margin_m: 0.015
-    description: "p1 at the graspable middle of the narrow shaft or neck; p2 at the top end along the shaft axis."
+    description: "p1 at the graspable middle of the narrow shaft or neck; p2 at the top center end along the shaft axis."
   thin_rim:
     symmetry_type: contour
     needs_roll: false

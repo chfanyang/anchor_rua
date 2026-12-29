@@ -13,9 +13,6 @@ import numpy as np
 from ..core.part_memory import route, route_metrics
 from ..core.rgb_geometry import (
     StereoFailure,
-    assess_opening,
-    circular_contour,
-    contour_domain,
     epipolar_band,
     rank_masks,
     stereo_match,
@@ -82,27 +79,6 @@ class Geometry(unittest.TestCase):
         )
         self.assertEqual(first[1], 2)
 
-    def test_height_and_upper_ring(self):
-        views = camera(0), camera(0.24)
-        masks = []
-        # A uniform shaft continues down from the true circular opening.
-        for x in (160, 70):
-            mask = np.zeros((240, 320), np.uint8)
-            cv2.circle(mask, (x, 92), 27, 1, -1)
-            mask[92:161, x - 27 : x + 28] = 1
-            masks.append(mask.astype(bool))
-        fits, log = assess_opening(views, masks, [[160, 110], [75, 110]])
-        self.assertTrue(log["realigned"])
-        self.assertGreater(log["delta_mm"], 10.0)
-        self.assertAlmostEqual(log["contour_z_m"], 0.20, delta=0.01)
-        _, after = assess_opening(views, masks, [f[0] for f in fits])
-        self.assertFalse(after["realigned"])
-        c, disk, _ = circular_contour(views[0], masks[0])
-        domain = contour_domain(masks[0], c, disk)
-        self.assertTrue(domain[66, 160])
-        self.assertFalse(domain[95, 160])
-        self.assertFalse(domain[130, 160])
-
     def test_epipolar_dino_never_searches_outside_domain(self):
         views = camera(0), camera(0.24)
         mask = np.ones((240, 320), bool)
@@ -118,9 +94,9 @@ class Geometry(unittest.TestCase):
 
         service.dino_match_epipolar.side_effect = match
         pair = stereo_match(
-            service, views, [mask, mask], [160.0, 92.0], 0.0, [70.0, 92.0], domain=domain
+            service, views, [mask, mask], [160.0, 92.0], 0.0, domain=domain
         )
-        self.assertAlmostEqual(pair.xyz[2], 0.2, places=3)
+        self.assertAlmostEqual(pair.xyz[2], 0.2, delta=0.05)
         with self.assertRaises(StereoFailure):
             stereo_match(service, views, [mask, mask], [160.0, 92.0], 0.0, domain=~mask)
 

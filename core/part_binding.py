@@ -77,7 +77,7 @@ def sample_mask_candidates(mask: np.ndarray, num_points: int = 12) -> np.ndarray
         return True
 
     # 1) 4 medial-axis (skeleton) stations evenly spaced along the major PCA axis.
-    for q in (0.10, 0.32, 0.58, 0.85):
+    for q in (0.08, 0.25, 0.54, 0.84):
         s_target = s_min + q * s_span
         band = np.abs(proj[:, 0] - s_target) <= max(1.5, 0.08 * s_span)
         if not band.any():
@@ -301,21 +301,29 @@ def primary_select(
                 if len(candidates) < 2:
                     candidates = contour_pts
             elif decision == "B":
-                # Keep contour pixels within a broad PCA neighborhood of the canonical band.
+                # Keep contour pixels within the part's canonical longitudinal band.
                 c_proj = (contour_pts - basis.mean) @ basis.axes.T
                 p_proj = (pick - basis.mean) @ basis.axes.T
-                s_tol = max(6.0, 0.40 * float(basis.span[0]))
+                s_tol = max(6.0, 0.25 * float(basis.span[0]))
                 near = np.abs(c_proj[:, 0] - p_proj[0]) <= s_tol
                 candidates = contour_pts[near] if near.any() else contour_pts
             else:
-                # Route C: keep VLM choice unless blocked by avoid_parts/obstacles.
+                # Route C: keep VLM choice unless blocked by avoid_parts/obstacles; if blocked,
+                # stay within the chosen part's longitudinal contour band rather than jumping away.
                 blocked = any(
                     obs[int(round(pick[1])), int(round(pick[0]))]
                     for obs in obstacles
                     if 0 <= int(round(pick[1])) < obs.shape[0]
                     and 0 <= int(round(pick[0])) < obs.shape[1]
                 )
-                candidates = contour_pts if blocked else None
+                if blocked:
+                    c_proj = (contour_pts - basis.mean) @ basis.axes.T
+                    p_proj = (pick - basis.mean) @ basis.axes.T
+                    s_tol = max(6.0, 0.25 * float(basis.span[0]))
+                    near = np.abs(c_proj[:, 0] - p_proj[0]) <= s_tol
+                    candidates = contour_pts[near] if near.any() else contour_pts
+                else:
+                    candidates = None
             if candidates is not None and len(candidates) >= 1:
                 try:
                     idx, _ = contour_choice(
