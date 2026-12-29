@@ -173,17 +173,29 @@ def sample_epipolar_segment(uv_view1, cam1, cam2, table_plane, z_range=(0.0, 0.4
     return [(float(x), float(y)) for x, y in uv if 0 <= x < w - 1 and 0 <= y < h - 1]
 
 
-def mask_chord(mask, uv, direction=(1.0, 0.0)):
-    """Contiguous silhouette chord through an interior anchor."""
+def mask_chord(mask, uv, direction=(1.0, 0.0), *, snap_px=2.0):
+    """Contiguous silhouette chord through an interior (or near-boundary) anchor."""
     d = np.asarray(direction, float)
     if np.linalg.norm(d) < 1e-6:
         raise ValueError("Degenerate chord")
     d = d / np.linalg.norm(d)
     h, w = mask.shape
+    center = np.asarray(uv, float)
+    cx, cy = int(round(center[0])), int(round(center[1]))
+    if not (0 <= cx < w and 0 <= cy < h and mask[cy, cx]):
+        ys, xs = np.where(mask)
+        if not len(xs):
+            raise ValueError("Chord center outside mask")
+        pts = np.column_stack((xs, ys)).astype(float)
+        dists = np.linalg.norm(pts - center, axis=1)
+        idx = int(dists.argmin())
+        if dists[idx] > snap_px:
+            raise ValueError("Chord center outside mask")
+        center = pts[idx]
     t = np.arange(0, np.hypot(h, w) + 2, 0.25)
     endpoints = []
     for sign in (-1, 1):
-        xy = np.asarray(uv) + sign * t[:, None] * d
+        xy = center + sign * t[:, None] * d
         x, y = np.rint(xy).astype(int).T
         inside = (x >= 0) & (x < w) & (y >= 0) & (y < h) & mask[y.clip(0, h - 1), x.clip(0, w - 1)]
         if not inside[0]:
@@ -282,127 +294,222 @@ def rank_masks(candidates, confirmed=(), band=None):
     return max(eligible, key=lambda item: item[0]) if eligible else None, rows
 
 
-def circular_contour(view, mask):
-    """Fit the upper silhouette of a level circular opening in a rectified plane.
+def ray_line_param(origin: np.ndarray, axis: np.ndarray, uv, cam: CameraFrame) -> float:
+    """Closest parameter s along (origin + s * axis) to the camera ray through uv."""
+    T = cam.T_world_from_cam_cv
+    c = T[:3, 3]
+    r = _unit(T[:3, :3] @ np.linalg.solve(cam.K, [float(uv[0]), float(uv[1]), 1.0]))
+    a = _unit(axis)
+    # Solve min_{s, t} || (origin + s * a) - (c + t * r) ||^2
+    w0 = origin - c
+    dot = float(a @ r)
+    denom = 1.0 - dot * dot
+    if denom < 1e-6:
+        raise ValueError("Viewing ray nearly parallel to target axis")
+    s = (dot * float(r @ w0) - float(a @ w0)) / denom
+    t = (float(r @ w0) - dot * float(a @ w0)) / denom
+    if t <= 0 or not np.isfinite(s):
+        raise ValueError("Ray-line intersection behind camera")
+    return float(s)
 
-    All horizontal planes induce the same normalized silhouette up to similarity.
-    The arbitrary reference plane is one metre below the optical center.
-    """
-    import cv2
-    from scipy.optimize import least_squares
 
-    x, y, w, h = cv2.boundingRect(mask.astype(np.uint8))
-    xs = np.where(mask.any(0))[0]
-    ys = mask[:, xs].argmax(axis=0)
-    sel = ys < y + 0.30 * h
-    if sel.sum() < 6:
-        raise StereoFailure("Insufficient upper silhouette")
-    altitude = view.T_world_from_cam_cv[2, 3] - 1.0
-    plane = ([0, 0, 1], -altitude)
-    pts = np.asarray([ray_table_intersection(i, j, view, plane) for i, j in zip(xs[sel], ys[sel])])
-    ctr = ray_table_intersection(x + w * 0.5, y + h * 0.2, view, plane)
-    scale = project_3d_to_2d(ctr, view)[2] / view.K[0, 0]
+def _projected_axis_2d(origin: np.ndarray, axis: np.ndarray, cam: CameraFrame) -> np.ndarray | None:
+    u0, v0, z0 = project_3d_to_2d(origin, cam)
+    u1, v1, z1 = project_3d_to_2d(origin + 0.02 * _unit(axis), cam)
+    if z0 <= 1e-6 or z1 <= 1e-6:
+        return None
+    vec = np.array([u1 - u0, v1 - v0], dtype=float)
+    norm = float(np.linalg.norm(vec))
+    return vec / norm if norm > 1e-4 else None
 
-    def err(a):
-        return np.linalg.norm((pts[:, :2] - ctr[:2]) / scale - a[:2], axis=1) - a[2]
 
-    result = least_squares(
-        err,
-        [0, 0, 0.42 * w],
-        loss="soft_l1",
-        f_scale=0.7,
-        bounds=([-0.25 * w, -0.22 * h, 0.22 * w], [0.25 * w, 0.25 * h, 0.57 * w]),
+def estimate_part_scale_rgb(
+    T_part: np.ndarray,
+    p1: np.ndarray,
+    p2: np.ndarray,
+    views: list[CameraFrame],
+    masks: list[np.ndarray],
+    table_plane: tuple[np.ndarray, float],
+):
+    """Pure-RGB physical scale (L, W, h_bottom, h_top) from multi-view masks and local frame."""
+    from .types import PartScale
+
+    p1 = np.asarray(p1, dtype=float)
+    p2 = np.asarray(p2, dtype=float)
+    n, d_plane = table_plane
+    n_unit = _unit(n)
+    d_norm = float(d_plane) / float(np.linalg.norm(n))
+
+    L = float(np.linalg.norm(p2 - p1))
+    v_axis = _unit(T_part[:3, 1])
+    w_axis = _unit(T_part[:3, 2])
+
+    # Width W: select view whose optical axis is closest to perpendicular to local v.
+    w_order = sorted(
+        range(len(views)),
+        key=lambda i: abs(float(views[i].T_world_from_cam_cv[:3, 2] @ v_axis)),
     )
-    center = ctr + scale * np.r_[result.x[:2], 0.0]
-    uv = np.array(project_3d_to_2d(center, view)[:2])
-    angles = np.linspace(0, np.pi * 2, 128, endpoint=False)
-    ring = (
-        center + result.x[2] * scale * np.c_[np.cos(angles), np.sin(angles), np.zeros_like(angles)]
+    width = None
+    for idx in w_order:
+        cam, mask = views[idx], np.asarray(masks[idx], dtype=bool)
+        uv1 = np.array(project_3d_to_2d(p1, cam)[:2])
+        v2d = _projected_axis_2d(p1, v_axis, cam)
+        if v2d is None:
+            v2d = np.array([1.0, 0.0])
+        # Try anchor p1; if p1 sits right on a silhouette tip, measure across midpoint of (p1, p2).
+        for probe_3d in (p1, 0.5 * (p1 + p2)):
+            uv_probe = np.array(project_3d_to_2d(probe_3d, cam)[:2])
+            try:
+                chord = mask_chord(mask, uv_probe, direction=v2d, snap_px=3.0)
+            except ValueError:
+                continue
+            if np.linalg.norm(chord[1] - chord[0]) >= 3.0:
+                try:
+                    s_a = ray_line_param(probe_3d, v_axis, chord[0], cam)
+                    s_b = ray_line_param(probe_3d, v_axis, chord[1], cam)
+                    cand = abs(s_b - s_a)
+                except ValueError:
+                    z = project_3d_to_2d(probe_3d, cam)[2]
+                    cand = float(np.linalg.norm((chord[1] - chord[0]) / cam.K.diagonal()[:2]) * z)
+                if np.isfinite(cand) and cand > 1e-4:
+                    width = float(cand)
+                    break
+        if width is not None:
+            break
+    if width is None or width <= 0:
+        # Conservative fallback from mask area at p1 depth if anchor lies outside chord corridor.
+        cam, mask = views[0], np.asarray(masks[0], dtype=bool)
+        z = project_3d_to_2d(p1, cam)[2]
+        _, _, bw, _ = cv2.boundingRect(mask.astype(np.uint8))
+        width = float(max(bw, 2) * z / cam.K[0, 0])
+
+    h_bottom = max(0.0, float(n_unit @ p1 + d_norm))
+
+    # Height above p1 along +w: choose view whose optical axis is most perpendicular to w.
+    h_order = sorted(
+        range(len(views)),
+        key=lambda i: abs(float(views[i].T_world_from_cam_cv[:3, 2] @ w_axis)),
     )
-    contour = np.array([project_3d_to_2d(p, view)[:2] for p in ring])
-    disk = np.zeros(mask.shape, np.uint8)
-    cv2.fillConvexPoly(disk, np.rint(contour).astype(np.int32), 1)
-    disk = mask & disk.astype(bool)
-    if not disk[tuple(uv.round().astype(int)[::-1])]:
-        raise StereoFailure("Occluded opening center")
-    return uv, disk, contour
+    h_top = 0.0
+    for idx in h_order:
+        cam, mask = views[idx], np.asarray(masks[idx], dtype=bool)
+        w2d = _projected_axis_2d(p1, w_axis, cam)
+        if w2d is None:
+            continue
+        uv1 = np.array(project_3d_to_2d(p1, cam)[:2])
+        # Walk along +w_2d from uv1 through mask to find upper silhouette boundary.
+        h_img, w_img = mask.shape
+        t = np.arange(0.0, np.hypot(h_img, w_img) + 1.0, 0.5)
+        ray_pts = uv1 + t[:, None] * w2d
+        rx, ry = np.rint(ray_pts).astype(int).T
+        in_bounds = (rx >= 0) & (rx < w_img) & (ry >= 0) & (ry < h_img)
+        in_mask = np.zeros_like(in_bounds)
+        in_mask[in_bounds] = mask[ry[in_bounds], rx[in_bounds]]
+        if in_mask.any():
+            last_idx = int(np.flatnonzero(in_mask)[-1])
+            uv_top = ray_pts[last_idx]
+            try:
+                h_est = ray_line_param(p1, w_axis, uv_top, cam)
+                h_top = max(0.0, float(h_est))
+                break
+            except ValueError:
+                pass
+
+    return PartScale(L=L, W=float(width), h_bottom=h_bottom, h_top=float(h_top))
 
 
-def silhouette_height(view, mask, xyz, contour):
-    """Backproject the top row with the fitted center-to-edge perspective correction."""
-    uvz = project_3d_to_2d(xyz, view)
-    edge = contour[np.argmin(contour[:, 1])]
-    y, x = np.where(mask)
-    top = [np.median(x[y == y.min()]), y.min()]
-    # Remove the apparent rise of the back lip of a level opening.
-    center_ray = np.asarray(top) + np.asarray(contour).mean(0) - edge
-    ray = np.linalg.solve(view.K, [*center_ray, 1.0])
-    T = view.T_world_from_cam_cv
-    return float(T[2, 3] + uvz[2] * T[2, :3] @ ray)
+def project_masks_to_table_cylinders(
+    obstacle_masks: dict[str, np.ndarray] | list[np.ndarray],
+    cam: CameraFrame,
+    table_plane: tuple[np.ndarray, float],
+):
+    """Project 2D RGB obstacle masks onto vertical bounding cylinders resting on table_plane."""
+    from .types import CylinderObstacle
 
+    n, d_plane = table_plane
+    n_unit = _unit(n)
+    d_norm = float(d_plane) / float(np.linalg.norm(n))
+    z_table = float(-d_norm / n_unit[2]) if abs(n_unit[2]) > 1e-6 else 0.0
 
-def contour_domain(mask, center, disk=None, *, extra_px=0):
-    """Visible annular support for boundary anchors including the far upper arc."""
-    import cv2
-
-    if disk is None:
-        width = np.linalg.norm(np.diff(mask_chord(mask, center), axis=0))
-        height = max(2.0, center[1] - np.where(mask)[0].min())
-        disk = np.zeros(mask.shape, np.uint8)
-        cv2.ellipse(
-            disk,
-            tuple(np.rint(center).astype(int)),
-            (round(width / 2), round(height)),
-            0,
-            0,
-            360,
-            1,
-            -1,
-        )
-    disk = np.asarray(disk, np.uint8)
-    radius = max(2, round(0.2 * np.sqrt(disk.sum() / np.pi))) + extra_px
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1,) * 2)
-    return mask & (cv2.morphologyEx(disk, cv2.MORPH_GRADIENT, kernel) > 0)
-
-
-def assess_opening(views, masks, initial, *, threshold_m=0.010, retry_contour=False):
-    """Independently check a disk hypothesis against two upper silhouette fits."""
-    try:
-        measured, err, _ = triangulate_checked(list(zip(views, initial, strict=True)))
-    except StereoFailure as failure:
-        if not retry_contour or "reprojection error" not in str(failure):
-            raise
-        # Do not use rejected depths. Independently fit each upper silhouette
-        # and require the replacement pair to clear the unchanged stereo gate.
-        fits = [circular_contour(view, mask) for view, mask in zip(views, masks, strict=True)]
-        fitted, fit_err, _ = triangulate_checked(
-            [(v, f[0]) for v, f in zip(views, fits, strict=True)]
-        )
-        top = silhouette_height(views[0], masks[0], fitted, fits[0][2])
-        if abs(top - fitted[2]) > threshold_m:
-            raise StereoFailure("Reconstructed rim inconsistent with upper silhouette") from failure
-        return fits, dict(
-            rejected=str(failure),
-            contour_z_m=float(fitted[2]),
-            silhouette_z_m=top,
-            contour_error_px=fit_err,
-            realigned=True,
-        )
-    fits = [circular_contour(view, mask) for view, mask in zip(views, masks, strict=True)]
-    fitted, fit_err, _ = triangulate_checked([(v, f[0]) for v, f in zip(views, fits, strict=True)])
-    top = silhouette_height(views[0], masks[0], measured, fits[0][2])
-    delta = max(top, fitted[2]) - measured[2]
-    realign = bool(delta > threshold_m)
-    diag = dict(
-        initial_z_m=float(measured[2]),
-        silhouette_z_m=top,
-        contour_z_m=float(fitted[2]),
-        initial_error_px=err,
-        contour_error_px=fit_err,
-        delta_mm=float(1000 * delta),
-        realigned=realign,
+    items = (
+        list(obstacle_masks.items())
+        if isinstance(obstacle_masks, dict)
+        else [(f"obstacle_{i}", m) for i, m in enumerate(obstacle_masks)]
     )
-    return fits, diag
+    cylinders = []
+    for name, raw in items:
+        mask = np.asarray(raw, dtype=bool)
+        ys, xs = np.where(mask)
+        if len(xs) < 5:
+            continue
+        y_max = int(ys.max())
+        base_sel = ys >= max(int(ys.min()), y_max - 2)
+        u_base = float(np.median(xs[base_sel]))
+        base_3d = ray_table_intersection(u_base, float(y_max), cam, table_plane)
+        depth_m = project_3d_to_2d(base_3d, cam)[2]
+        x, y, bw, _ = cv2.boundingRect(mask.astype(np.uint8))
+        radius_m = float(0.5 * bw * depth_m / cam.K[0, 0])
+        top_sel = ys <= min(y_max, int(ys.min()) + 2)
+        u_top = float(np.median(xs[top_sel]))
+        try:
+            height_m = max(0.01, ray_line_param(base_3d, n_unit, (u_top, float(ys.min())), cam))
+        except ValueError:
+            height_m = float(max(1, y_max - int(ys.min())) * depth_m / cam.K[1, 1])
+        cylinders.append(
+            CylinderObstacle(
+                center_xy=base_3d[:2].copy(),
+                radius_m=radius_m,
+                z_min=z_table,
+                z_max=z_table + height_m,
+                name=str(name),
+            )
+        )
+    return cylinders
+
+
+def check_gripper_reprojection(
+    T_world_from_ee: np.ndarray,
+    finger_offsets_ee: np.ndarray,
+    cam: CameraFrame,
+    obj_mask: np.ndarray,
+    *,
+    max_dist_px: float = 12.0,
+):
+    """Verify projected gripper fingertips against an RGB object mask."""
+    from .types import ReprojReport, checked_pose
+
+    T = checked_pose(T_world_from_ee)
+    offsets = np.atleast_2d(np.asarray(finger_offsets_ee, dtype=float))
+    mask = np.asarray(obj_mask, dtype=bool)
+    h, w = mask.shape
+    dist_map = cv2.distanceTransform((~mask).astype(np.uint8), cv2.DIST_L2, 5)
+
+    uvs = []
+    in_view = True
+    overlap = 0
+    min_dist = float("inf")
+    for offset in offsets:
+        pt = T[:3, 3] + T[:3, :3] @ offset
+        u, v, z = project_3d_to_2d(pt, cam)
+        uvs.append([u, v])
+        if z <= 0 or not (0 <= u < w and 0 <= v < h):
+            in_view = False
+            continue
+        xi, yi = int(np.clip(round(u), 0, w - 1)), int(np.clip(round(v), 0, h - 1))
+        if mask[yi, xi]:
+            overlap += 1
+            min_dist = 0.0
+        else:
+            min_dist = min(min_dist, float(dist_map[yi, xi]))
+    projected = np.asarray(uvs, dtype=float)
+    ok = in_view and min_dist <= max_dist_px
+    return ReprojReport(
+        in_view=in_view,
+        overlap_count=overlap,
+        min_dist_px=float(min_dist),
+        projected_uvs=projected,
+        ok=ok,
+    )
 
 
 @dataclass
@@ -416,56 +523,88 @@ class StereoMatch:
     diagnostics: dict
 
 
-def stereo_match(client, views, masks, uv, table_z, support_uv=None, sigma_px=2.0, domain=None):
-    """Score only the intersection of the 1D segment and the mask in camera two.
+def stereo_match(
+    client,
+    views,
+    masks,
+    uv,
+    table_z,
+    *,
+    z_range=(0.0, 0.40),
+    num_samples=512,
+    domain=None,
+    canonical_uv2=None,
+    use_canonical=False,
+    min_angle_deg=10.0,
+):
+    """Pure 1D epipolar correspondence in view 2 inside the table-height slab and object mask.
 
-    A visible disk or a fitted support plane can disambiguate repeated appearances.
-    Keep both the raw DINO maximum and the support-regularized match for auditing.
+    No analytical height-plane penalty is applied: Route A/C picks the unconstrained 1D DINO
+    maximum along the epipolar segment; Route B intersects the epipolar segment with the
+    canonical 2D PCA contour prediction in view 2.
     """
     a, b = views
-    line = sample_epipolar_segment(
-        uv, a, b, ([0.0, 0.0, 1.0], -table_z), z_range=(0.0, 0.4), num_samples=2049
-    )
-    q = client.dino_features(a.rgb, masks[0], [uv])
-    query_line = np.asarray(line).reshape(-1, 2)
-    if domain is not None:
-        x, y = query_line.round().astype(int).T
-        query_line = query_line[(domain & masks[1])[y, x]]
+    table_plane = table_z if isinstance(table_z, tuple) else ([0.0, 0.0, 1.0], -float(table_z))
+    line = sample_epipolar_segment(uv, a, b, table_plane, z_range=z_range, num_samples=num_samples)
+    query_line = np.asarray(line, dtype=float).reshape(-1, 2)
+    mask2 = np.asarray(masks[1], dtype=bool)
+    if len(query_line):
+        x, y = np.rint(query_line).astype(int).T
+        h, w = mask2.shape
+        valid = (x >= 0) & (x < w) & (y >= 0) & (y < h)
+        if domain is not None:
+            area = mask2 & np.asarray(domain, dtype=bool)
+        else:
+            area = mask2
+        valid[valid] &= area[y[valid], x[valid]]
+        query_line = query_line[valid]
     if not len(query_line):
         raise StereoFailure("Empty epipolar support")
+
+    q = client.dino_features(a.rgb, masks[0], [uv])
     try:
         match = client.dino_match_epipolar(b.rgb, masks[1], q, query_line)
     except RuntimeError as exc:
         if "HTTP 422" not in str(exc):
             raise
         raise StereoFailure("No valid epipolar correspondence") from exc
-    xy = np.array(match["samples"])
-    cosine = np.array(match["scores"])
-    score = cosine.copy()
-    if support_uv is not None:
-        distance = np.linalg.norm(xy - support_uv, axis=1)
-        score -= 0.055 * (distance / sigma_px) ** 2
-        if distance.min() > 8:
-            raise StereoFailure(f"Stereo support mismatch {distance.min():.1f}px")
-    i = int(score.argmax())
-    pair = (uv, xy[i])
-    xyz, error, parallax = triangulate_checked(list(zip(views, pair, strict=True)))
+    xy = np.asarray(match["samples"], dtype=float)
+    cosine = np.asarray(match["scores"], dtype=float)
+    dino_idx = int(cosine.argmax())
+
+    if use_canonical and canonical_uv2 is not None:
+        dists = np.linalg.norm(xy - np.asarray(canonical_uv2, dtype=float), axis=1)
+        i = int(dists.argmin())
+        mode = "epipolar_canonical"
+        canonical_dist_px = float(dists[i])
+    else:
+        i = dino_idx
+        mode = "epipolar_dino"
+        canonical_dist_px = None
+
+    pair = (tuple(np.asarray(uv, dtype=float).tolist()), tuple(xy[i].tolist()))
+    xyz, error, parallax = triangulate_checked(
+        list(zip(views, pair, strict=True)), min_angle_deg=min_angle_deg
+    )
     bank = np.vstack([q, client.dino_features(b.rgb, masks[1], [xy[i]])])
     diag = dict(
         uv=np.asarray(pair).tolist(),
-        raw_peak=match["peak_score"],
+        mode=mode,
+        raw_peak=float(match["peak_score"]),
         chosen_score=float(cosine[i]),
-        sample_count=len(xy),
-        reprojection_px=error,
-        angle_deg=parallax,
-        support_distance_px=float(distance[i]) if support_uv is not None else None,
+        dino_peak_uv=xy[dino_idx].tolist(),
+        canonical_dist_px=canonical_dist_px,
+        sample_count=int(len(xy)),
+        reprojection_px=float(error),
+        angle_deg=float(parallax),
     )
-    return StereoMatch(pair, xyz, bank, np.asarray(line), xy, cosine, diag)
+    return StereoMatch(pair, xyz, bank, np.asarray(line, dtype=float), xy, cosine, diag)
 
 
-def segment_scene(client, views, prompts, table_z, out, report):
-    """Confirm instances in order. Reuse neither a full object nor a nested fragment."""
-    confirmed = []
+def segment_scene(client, views, prompts, table_z, out=None, report=None, *, confirmed=None):
+    """Confirm instances in order using epipolar-band + mutual-exclusion ranking."""
+    confirmed = list(confirmed) if confirmed is not None else []
+    results = []
     for prompt in prompts:
         masks = []
         for i, view in enumerate(views):
@@ -479,107 +618,43 @@ def segment_scene(client, views, prompts, table_z, out, report):
             except RuntimeError as exc:
                 if "HTTP 422" not in str(exc):
                     raise
-                raise StereoFailure("Missing segmentation candidates") from exc
+                raise StereoFailure(f"Missing segmentation candidates for {prompt}") from exc
             best, rows = rank_masks(proposals, known, band)
-            overlay = view.rgb[:, :, ::-1].copy()
-            if band is not None:
-                overlay[band] = (overlay[band] * 0.5 + np.array([105, 60, 0])).astype(np.uint8)
-            for k, candidate in enumerate(proposals, 1):
-                ok = best and k == best[1]
-                color = (0, 255, 0) if ok else (0, 40, 255)
-                mask = candidate["mask"].astype(np.uint8)
-                cv2.imwrite(str(out / f"{stem}_candidate_{k}.png"), mask * 255)
-                cv2.drawContours(
-                    overlay,
-                    cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0],
-                    -1,
-                    color,
-                    1,
-                )
-                cv2.putText(
-                    overlay,
-                    str(k),
-                    tuple(candidate["bbox"][:2]),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.5,
-                    color,
-                    1,
-                )
-            cv2.imwrite(str(out / f"{stem}_candidates.png"), overlay)
-            diag = report.setdefault("segment", {})[stem] = dict(candidates=rows)
+            if out is not None:
+                overlay = view.rgb[:, :, ::-1].copy()
+                if band is not None:
+                    overlay[band] = (overlay[band] * 0.5 + np.array([105, 60, 0])).astype(np.uint8)
+                for k, candidate in enumerate(proposals, 1):
+                    ok = best and k == best[1]
+                    color = (0, 255, 0) if ok else (0, 40, 255)
+                    mask = candidate["mask"].astype(np.uint8)
+                    cv2.imwrite(str(out / f"{stem}_candidate_{k}.png"), mask * 255)
+                    cv2.drawContours(
+                        overlay,
+                        cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0],
+                        -1,
+                        color,
+                        1,
+                    )
+                    cv2.putText(
+                        overlay,
+                        str(k),
+                        tuple(candidate["bbox"][:2]),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.5,
+                        color,
+                        1,
+                    )
+                cv2.imwrite(str(out / f"{stem}_candidates.png"), overlay)
+            diag = report.setdefault("segment", {})[stem] = dict(candidates=rows) if report is not None else {}
             if best is None:
                 raise StereoFailure(f"No mutually exclusive candidate on {stem}")
             _, rank, result = best
             raw = result.pop("mask")
             diag.update(result, rank=rank)
-            cv2.imwrite(str(out / (stem + "_mask.png")), raw.astype(np.uint8) * 255)
+            if out is not None:
+                cv2.imwrite(str(out / (stem + "_mask.png")), raw.astype(np.uint8) * 255)
             masks.append(raw)
         confirmed.append(masks)
-    return confirmed
-
-
-def opening_support(
-    client,
-    views,
-    masks,
-    initial,
-    table_z,
-    out,
-    log,
-    *,
-    fit_contour,
-    contour_extra_px=0,
-    retry_contour=False,
-):
-    """Resolve a stereo anchor using a compact interior or a silhouette-derived aperture."""
-    centers = [i[0] for i in initial]
-    disks = [i[1] for i in initial]
-    realigned = False
-    if fit_contour:
-        fits, diag = assess_opening(views, masks, centers, retry_contour=retry_contour)
-        log["height_check"] = diag
-        realigned = diag["realigned"]
-        if realigned:
-            centers = [f[0] for f in fits]
-            disks = [f[1] for f in fits]
-    _, error, angle = triangulate_checked(list(zip(views, centers, strict=True)))
-    edges = []
-    cores = []
-    for view, mask, center, disk in zip(views, masks, centers, disks, strict=True):
-        edge = contour_domain(
-            mask, center, disk if fit_contour else None, extra_px=contour_extra_px
-        )
-        edges.append(edge)
-        cores.append(disk)
-        img = view.rgb[:, :, ::-1].copy()
-        img[edge] = (img[edge] * 0.45 + np.array([20, 136, 30])).astype(np.uint8)
-        for pt, color in [(initial[len(edges) - 1][0], (0, 0, 255)), (center, (255, 255, 0))]:
-            cv2.drawMarker(img, tuple(np.rint(pt).astype(int)), color, cv2.MARKER_CROSS, 10, 1)
-        cv2.imwrite(str(out / f"{log['label']}_{view.name}_support.png"), img)
-    top = stereo_match(
-        client, views, masks, centers[0], table_z, centers[1], sigma_px=0.85, domain=cores[1]
-    )
-    log.update(
-        independent_error_px=error, angle_deg=angle, match=top.diagnostics, z_m=float(top.xyz[2])
-    )
-    if fit_contour and log["height_check"]["contour_z_m"] - top.xyz[2] > 0.010:
-        raise StereoFailure("Upper contour height inconsistent after stereo matching")
-    return centers[0], disks[0], top, edges, cores, realigned
-
-
-def upper_component(view, mask):
-    """A color-relative region proposal. A smooth surface may include the entire body."""
-    _, y, _, height = cv2.boundingRect(mask.astype(np.uint8))
-    row = y + max(1, round(height * 0.12))
-    xs = np.flatnonzero(mask[row])
-    if not len(xs):
-        raise StereoFailure("Missing upper component")
-    image = view.rgb.astype(float)
-    ref = np.median(image[row, xs], axis=0)
-    within = mask & (np.linalg.norm(image - ref, axis=2) < 75.0)
-    n, labels, stats, centers = cv2.connectedComponentsWithStats(within.astype(np.uint8))
-    hits = [i for i in range(1, n) if np.any(labels[row] == i) and stats[i, 4] > 10]
-    if not hits:
-        raise StereoFailure("No upper component")
-    k = max(hits, key=lambda i: stats[i, 4])
-    return centers[k], labels == k
+        results.append(masks)
+    return results

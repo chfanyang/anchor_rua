@@ -21,9 +21,6 @@ class Archetype:
     width_margin_m: float = 0.015
     T_part_from_tcp_template: list = field(default_factory=lambda: np.eye(4).tolist())
     articulation_axis: tuple | None = None
-    # Dimensionless transport parameters, in multiples of local diameter.
-    standoff_widths: float = 0.0
-    retreat_widths: float = 0.0
 
     def metric_offset(self, scale):
         dv, dw, *rpy = self.residual_vw_rpy
@@ -141,7 +138,11 @@ class PartMemory:
             if state["version"] != 1:
                 raise ValueError("Unsupported memory schema")
             for name, data in state["archetypes"].items():
-                self.priors[name] = Archetype(**data)
+                allowed = {f.name for f in Archetype.__dataclass_fields__.values()}
+                clean = {k: v for k, v in data.items() if k in allowed}
+                if "residual_vw_rpy" in clean:
+                    clean["residual_vw_rpy"] = tuple(clean["residual_vw_rpy"])
+                self.priors[name] = Archetype(**clean)
             for key, row in state["parts"].items():
                 anchors = []
                 for item in row["anchors"]:

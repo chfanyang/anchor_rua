@@ -97,6 +97,24 @@ def rotate(axis, angle_rad):
 
 
 @dataclass(frozen=True)
+class CylinderObstacle:
+    center_xy: np.ndarray
+    radius_m: float
+    z_min: float
+    z_max: float
+    name: str = ""
+
+
+@dataclass(frozen=True)
+class ReprojReport:
+    in_view: bool
+    overlap_count: int
+    min_dist_px: float
+    projected_uvs: np.ndarray
+    ok: bool
+
+
+@dataclass(frozen=True)
 class ExecResult:
     ok: bool
     error: str | None = None
