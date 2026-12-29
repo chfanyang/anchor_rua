@@ -7,7 +7,7 @@ import numpy as np
 from ..core.types import rotate, translate
 
 
-def run(ex, arm="left", *, pretilt_deg=75.0, max_deg=132.0, pour_step_deg=1.0, hold_steps=30, gap_ratio=1.15, retreat_ratio=1.15, guard=None):
+def run(ex, arm="left", *, pretilt_deg=75.0, max_deg=132.0, pour_step_deg=1.0, hold_steps=42, gap_ratio=1.15, retreat_ratio=1.15, guard=None):
     side = np.array([1.0 if arm == "left" else -1.0, 0.0, 0.0])
     neck = ex.frame("bottle", "neck", arm=arm)
     rim = ex.frame("bottle", "rim", arm=arm, task_dir_hint=side, avoid_parts=[neck])

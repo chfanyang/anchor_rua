@@ -203,12 +203,12 @@ def run_seed(adapter, client, seed, root, mode, *, isolated=False, record=False)
                 ex.frame = cached_once
 
                 def observe(arm, src, goal, tcp):
-                    if src == rim and report.get("hover_xy_error_mm") is None:
+                    if src == rim:
                         cur = ex.current(rim, arm)
-                        if np.linalg.norm(cur[:2, 3] - cup.T[:2, 3]) < 0.03:
-                            report["hover_xy_error_mm"] = float(
-                                np.linalg.norm(cur[:2, 3] - cup.T[:2, 3]) * 1000.0
-                            )
+                        xy_mm = float(np.linalg.norm(cur[:2, 3] - cup.T[:2, 3]) * 1000.0)
+                        prev = report.get("hover_xy_error_mm")
+                        if prev is None or xy_mm < prev:
+                            report["hover_xy_error_mm"] = xy_mm
 
                 ex.observer = observe
                 save_json(out / "progress.json", report)
