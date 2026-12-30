@@ -104,6 +104,10 @@ class RoboDojoAdapter(BaseEnvAdapter):
         active = ARMS if arm == "both" else (arm,)
         if not getattr(self, "_home", None):
             raise RuntimeError("Reset with native arm encoders before homing")
+        # Ensure grippers are open before homing (satisfies native is_all_gripper_open checks).
+        for a in active:
+            if not self.env.end_flag[0] and float(sum(self.fingers(a))) < 0.075:
+                self.set_gripper(a, 0.088)
         start = {a: self.joints(a) for a in active}
         delta = {a: self._home[a] - start[a] for a in active}
         if not all(np.isfinite(d).all() for d in delta.values()):
@@ -113,6 +117,9 @@ class RoboDojoAdapter(BaseEnvAdapter):
         n = max(1, int(np.ceil(1.875 * span / 0.04)))
         if not hasattr(self, "_commands"):
             self._commands = self._action(active[0], "arm_joint_state")
+        for a in active:
+            self._commands[a + "_ee_joint_state"] = np.array([1.0])
+        i = 0
         for i in range(n + 5):
             if self.env.end_flag[0]:
                 break
@@ -261,7 +268,14 @@ class RoboDojoAdapter(BaseEnvAdapter):
         }
 
     def move_ee_pose(
-        self, arm: Arm, T_world_from_ee: np.ndarray, compliant: bool = False, max_steps: int = 60
+        self,
+        arm: Arm,
+        T_world_from_ee: np.ndarray,
+        compliant: bool = False,
+        max_steps: int = 80,
+        *,
+        tol_pos: float | None = None,
+        tol_ang: float | None = None,
     ) -> dict:
         """Bounded EvalEnv Cartesian actions. X5 exposes no force control or force readback."""
         if compliant:
@@ -273,6 +287,8 @@ class RoboDojoAdapter(BaseEnvAdapter):
         if self.local_ik:
             from .x5_ik import fk, solve
 
+            pos_thresh = 0.0018 if tol_pos is None else float(tol_pos)
+            ang_thresh = 0.018 if tol_ang is None else float(tol_ang)
             q = self.joints(arm)
             # Calibrate base from the measured TCP and encoders, never from scene state.
             base = tcp_to_flange(self.get_ee_pose(arm)) @ np.linalg.inv(fk(q))
@@ -285,7 +301,7 @@ class RoboDojoAdapter(BaseEnvAdapter):
                 actual = self.get_ee_pose(arm)
                 dist = np.linalg.norm(target[:3, 3] - actual[:3, 3])
                 angle = Rotation.from_matrix(target[:3, :3].T @ actual[:3, :3]).magnitude()
-                if dist < 0.0018 and angle < 0.018:
+                if dist < pos_thresh and angle < ang_thresh:
                     return dict(status="reached", reached=True, contact_force=None, steps=i)
                 if i < min(n + 8, max_steps):
                     self.command_joints(arm, goal)
@@ -295,6 +311,8 @@ class RoboDojoAdapter(BaseEnvAdapter):
                 contact_force=None,
                 steps=i,
             )
+        pos_thresh = 0.005 if tol_pos is None else float(tol_pos)
+        ang_thresh = float(np.deg2rad(2)) if tol_ang is None else float(tol_ang)
         quat = Rotation.from_matrix(flange[:3, :3]).as_quat()
         action = self._action(arm, "ee_pose")
         action[f"{arm}_ee_pose"] = np.r_[flange[:3, 3], quat[[3, 0, 1, 2]]]
@@ -305,7 +323,7 @@ class RoboDojoAdapter(BaseEnvAdapter):
             actual = self.get_ee_pose(arm)
             dist = np.linalg.norm(target[:3, 3] - actual[:3, 3])
             angle = Rotation.from_matrix(target[:3, :3].T @ actual[:3, :3]).magnitude()
-            if dist <= 0.005 and angle <= np.deg2rad(2):
+            if dist <= pos_thresh and angle <= ang_thresh:
                 return dict(status="reached", reached=True, contact_force=None, steps=i + 1)
         return dict(status="timeout", reached=False, contact_force=None, steps=max_steps)
 
