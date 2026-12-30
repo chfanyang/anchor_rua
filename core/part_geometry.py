@@ -506,3 +506,75 @@ def build_obstacle_cylinders(
             )
 
     return cylinders
+
+
+def _seg_circle_dist(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> tuple[float, float]:
+    ab = b - a
+    denom = float(ab @ ab)
+    t = 0.0 if denom < 1e-12 else float(np.clip(((c - a) @ ab) / denom, 0.0, 1.0))
+    return float(np.linalg.norm(a + t * ab - c)), t
+
+
+def check_cylinder_collision(
+    p0: Sequence[float],
+    p1: Sequence[float],
+    obstacles: Sequence[ObstacleCylinder],
+    *,
+    clearance: float = 0.04,
+    z_check: float | None = None,
+) -> list[ObstacleCylinder]:
+    """Return obstacles whose inflated 2D disk intersects XY segment p0->p1."""
+    a = np.asarray(p0, dtype=np.float64).reshape(-1)[:2]
+    b = np.asarray(p1, dtype=np.float64).reshape(-1)[:2]
+    hits: list[ObstacleCylinder] = []
+    for cyl in obstacles:
+        if z_check is not None and (not cyl.no_fly) and cyl.z_top + 0.02 < z_check:
+            continue
+        r_eff = cyl.radius + float(clearance)
+        if _seg_circle_dist(a, b, cyl.center_xy)[0] >= r_eff:
+            continue
+        if min(np.linalg.norm(a - cyl.center_xy), np.linalg.norm(b - cyl.center_xy)) < r_eff * 0.85:
+            continue
+        hits.append(cyl)
+    return hits
+
+
+def compute_detour_xy(
+    p0: Sequence[float],
+    p1: Sequence[float],
+    obstacles: Sequence[ObstacleCylinder],
+    *,
+    clearance: float = 0.05,
+    table_z: float = 0.765,
+    max_lift_z: float | None = None,
+) -> dict:
+    """Suggest safe cruise height and optional XY tangent detour around blocking cylinders."""
+    p0a = np.asarray(p0, dtype=np.float64).reshape(-1)[:3]
+    p1a = np.asarray(p1, dtype=np.float64).reshape(-1)[:3]
+    z_cap = (table_z + 0.24) if max_lift_z is None else float(max_lift_z)
+    z_cruise = max(float(p0a[2]), float(p1a[2]), table_z + 0.12)
+    hits = check_cylinder_collision(p0a, p1a, obstacles, clearance=clearance)
+    tall: list[tuple[ObstacleCylinder, float]] = []
+    a, b = p0a[:2], p1a[:2]
+    for cyl in hits:
+        if (not cyl.no_fly) and cyl.z_top + 0.045 <= z_cap:
+            z_cruise = max(z_cruise, cyl.z_top + 0.045)
+        else:
+            tall.append((cyl, _seg_circle_dist(a, b, cyl.center_xy)[1]))
+    detour: list[np.ndarray] = []
+    if tall:
+        cyl = min(tall, key=lambda item: item[1])[0]
+        ab = b - a
+        norm = float(np.linalg.norm(ab))
+        if norm > 1e-6:
+            perp = np.array([-ab[1], ab[0]], dtype=np.float64) / norm
+            r_clr = cyl.radius + float(clearance) + 0.02
+            cands = (cyl.center_xy + r_clr * perp, cyl.center_xy - r_clr * perp)
+
+            def _cost(pt: np.ndarray) -> float:
+                pen = (1.0 + (-0.38 - pt[1]) * 5.0) if pt[1] < -0.38 else 0.0
+                pen += (1.0 + (abs(pt[0]) - 0.58) * 5.0) if abs(pt[0]) > 0.58 else 0.0
+                return float(np.linalg.norm(pt - a) + np.linalg.norm(b - pt)) + pen
+
+            detour.append(min(cands, key=_cost))
+    return {"z_cruise": float(z_cruise), "detour_xy": detour, "collisions": [c.name for c in hits]}

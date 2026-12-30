@@ -285,14 +285,22 @@ class RoboDojoAdapter(BaseEnvAdapter):
         target = checked_pose(T_world_from_ee)
         flange = tcp_to_flange(target)
         if self.local_ik:
-            from .x5_ik import fk, solve
+            from ..core import kinematics as kin
 
             pos_thresh = 0.0018 if tol_pos is None else float(tol_pos)
             ang_thresh = 0.018 if tol_ang is None else float(tol_ang)
             q = self.joints(arm)
-            # Calibrate base from the measured TCP and encoders, never from scene state.
-            base = tcp_to_flange(self.get_ee_pose(arm)) @ np.linalg.inv(fk(q))
-            goal = solve(base, flange, q)
+            # Calibrate base from measured TCP and encoders, never from scene state.
+            base = tcp_to_flange(self.get_ee_pose(arm)) @ np.linalg.inv(kin.fk_local(q))
+            extra = [self._home[arm]] if getattr(self, "_home", None) and arm in self._home else ()
+            ik = kin.best_solution(
+                arm, target, q, extra_seeds=extra, check_table=False, base_T=base
+            )
+            if not ik.ok:
+                raise ValueError(
+                    f"Unreachable X5 pose: pos_err={ik.pos_err_m:.4f}m, rot_err={ik.rot_err_deg:.2f}deg"
+                )
+            goal = np.asarray(ik.q, dtype=float)
             n = max(1, int(np.ceil(max(abs(q - goal)) / 0.06)))
             if n > max_steps:
                 return dict(status="step_budget", reached=False, contact_force=None, steps=0)
